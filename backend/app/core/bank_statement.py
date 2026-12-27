@@ -1,13 +1,16 @@
-import csv
 import hashlib
 import io
 import re
 from collections import defaultdict
 from datetime import datetime
 
-import openpyxl
+import msoffcrypto
 import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
+
+
+# [FIX 2] Readers for .xls, text, HTML, OFX, QIF, MT940 and CAMT files.
+from app.core.statement_formats import table_candidates, tagged_entries
 
 
 class StatementError(Exception):
@@ -55,26 +58,31 @@ STOP_TOKENS = {
     "UPI", "DR", "CR", "P2A", "P2M", "P2P", "TO", "BY", "TRANSFER", "NEFT", "IMPS", "RTGS",
     "PAYMENT", "PAY", "DEBIT", "CREDIT", "TRF", "FROM", "ACH", "ECS", "NACH", "MOB", "INB",
     "TPT", "BIL", "ONL", "NET", "MB", "OTHERS", "SELF", "REF", "NO", "THROUGH", "ACH D", "ACH C", "D", "C",
+    "MANDATE",  # [FIX 4] autopay rows were all named "Mandate"
 }
 
 CHARGE_WORDS = ("charges", "cgst", "sgst", "igst", "gst on", "service tax", "annual fee", "amc ", "min bal", "penalty", "chgs", "chrg", "rtnchg", "return chg", "dept - admn")
 
 
 def _classify_header(text):
-    t = re.sub(r"[^a-z]", "", text.lower())
+    # [FIX 3] Ignore "(INR)" / "Rs." in headers, and spot a separate Dr/Cr column.
+    plain = re.sub(r"\(.*?\)|\b(inr|rs)\b\.?", "", text.lower())
+    t = re.sub(r"[^a-z]", "", plain)
     if not t:
         return None
+    if t in ("drcr", "crdr", "debitcredit", "creditdebit", "drcrindicator", "crdrindicator", "type", "txntype", "transactiontype"):
+        return "drcr"
     if t.startswith("withdraw") or t.startswith("debit") or t in ("dr", "paidout", "moneyout"):
         return "debit"
     if t.startswith("deposit") or t.startswith("credit") or t in ("cr", "paidin", "moneyin"):
         return "credit"
     if t in ("balance", "closingbalance", "bal", "runningbalance") or t.startswith("closingbal"):
         return "balance"
-    if t in ("narration", "description", "particulars", "details", "remarks", "transactiondetails", "transactionremarks", "transactiondescription"):
+    if t in ("narration", "description", "particulars", "details", "remarks", "transactiondetails", "transactionremarks", "transactiondescription", "transactionparticulars", "narrative"):
         return "narration"
     if t in ("amount", "txnamount", "transactionamount"):
         return "amount"
-    if t in ("date", "txndate", "transactiondate", "postingdate", "tran date", "trandate"):
+    if t in ("date", "txndate", "transactiondate", "postingdate", "trandate", "valuedate", "valuedt", "txnposteddate"):  # [FIX 3] more date headings
         return "date"
     return None
 
@@ -505,6 +513,9 @@ def _headerless_entries(pages):
 
 
 def _entries_to_debits(raw_entries):
+    # [FIX 5] Some banks list the newest row first; balance checks need oldest first.
+    if raw_entries and raw_entries[0]["date"] > raw_entries[-1]["date"]:
+        raw_entries = raw_entries[::-1]
     debits = []
     prev_balance = None
     dr_x, cr_x = [], []
@@ -581,7 +592,7 @@ def parse_pdf_statement(content, password=None):
 
 def _table_rows_to_debits(rows):
     header_idx, cols = None, {}
-    for i, row in enumerate(rows[:40]):
+    for i, row in enumerate(rows[:80]):  # [FIX 3] long account-details preamble
         found = {}
         for j, cell in enumerate(row):
             kind = _classify_header(str(cell)) if cell is not None else None
@@ -614,34 +625,62 @@ def _table_rows_to_debits(rows):
                 value, flag = _parse_amount(raw_value)
                 if value is not None:
                     nums[kind] = (value, flag)
+        # [FIX 3] A separate Dr/Cr column says which way the money went.
+        mark = str(cell("drcr") or "").strip().lower().rstrip(".")
+        if "amount" in nums and mark in ("dr", "d", "debit", "cr", "c", "credit"):
+            nums["amount"] = (abs(nums["amount"][0]), "dr" if mark.startswith("d") else "cr")
         raw.append({"date": date, "narration": re.sub(r"\s+", " ", str(cell("narration") or "")).strip(), "nums": nums})
     return raw
 
 
-def parse_table_statement(filename, content):
-    lower = filename.lower()
-    if lower.endswith(".csv"):
-        text = content.decode("utf-8-sig", errors="ignore")
-        rows = list(csv.reader(io.StringIO(text)))
-    else:
-        wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-        rows = []
-        for ws in wb.worksheets:
-            rows.extend([list(r) for r in ws.iter_rows(values_only=True)])
-    raw = _table_rows_to_debits(rows)
+# [FIX 2] Start of replaced section: every non-PDF format now goes through here.
+def _open_excel(content, password):
+    """Unlocks a password-protected Excel file; other files pass through."""
+    if content[:4] != b"\xd0\xcf\x11\xe0":
+        return content
+    try:
+        office = msoffcrypto.OfficeFile(io.BytesIO(content))
+        if not office.is_encrypted():
+            return content
+    except Exception:
+        return content
+    if not password:
+        raise StatementError("PASSWORD_REQUIRED", "This file is password protected. Enter its password to continue.")
+    try:
+        office.load_key(password=password)
+        unlocked = io.BytesIO()
+        office.decrypt(unlocked)
+    except Exception:
+        raise StatementError("PASSWORD_INCORRECT", "That password didn't unlock the file. Please try again.")
+    return unlocked.getvalue()
+
+
+def parse_table_statement(content, password=None):
+    content = _open_excel(content, password)
+    try:
+        raw = tagged_entries(content)
+        if raw is None:
+            # Text files may use different separators; keep the one that reads the most rows.
+            raw = max((_table_rows_to_debits(rows) for rows in table_candidates(content)), key=len)
+    except Exception:
+        raise StatementError("UNREADABLE", "Couldn't read this file. Download it again from your bank.")
     if not raw:
         raise StatementError("NO_TRANSACTIONS", "No transaction table was recognised in this file.")
     return None, _finalize(_entries_to_debits(raw)), len(raw)
 
 
+SUPPORTED = (".pdf", ".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".ofx", ".qfx", ".qif", ".sta", ".mt940", ".940", ".xml")
+
+
 def parse_bank_statement(filename, content, password=None):
     lower = (filename or "").lower()
+    if not lower.endswith(SUPPORTED):
+        raise StatementError("UNSUPPORTED", "Upload a PDF, Excel, CSV, text, OFX, QIF, MT940 or CAMT.053 statement.")
     if lower.endswith(".pdf"):
         bank, items, total_rows = parse_pdf_statement(content, password)
-    elif lower.endswith((".csv", ".xlsx", ".xlsm")):
-        bank, items, total_rows = parse_table_statement(lower, content)
     else:
-        raise StatementError("UNSUPPORTED", "Upload a bank statement as a PDF, XLSX or CSV file.")
+        bank, items, total_rows = parse_table_statement(content, password)
+    # [FIX 2] End of replaced section.
     items.sort(key=lambda i: i["date"])
     months = defaultdict(lambda: {"count": 0, "total": 0.0})
     for item in items:

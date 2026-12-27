@@ -67,12 +67,20 @@ async def import_transactions(
     content = await file.read()
     fallback_year = year or datetime.utcnow().year
 
+    # [FIX 1] Never crash here; hand bank statements over to the statement importer.
     try:
         parsed, skipped = parse_statement(file.filename, content, fallback_year)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        parsed, skipped = [], 0
 
     if not parsed:
+        try:
+            parse_bank_statement(file.filename, content)
+            is_statement = True
+        except StatementError as e:
+            is_statement = e.code == "PASSWORD_REQUIRED"
+        if is_statement:
+            raise HTTPException(status_code=400, detail={"code": "BANK_STATEMENT"})
         raise HTTPException(
             status_code=400,
             detail="No recognizable transaction rows found. Make sure the file has "

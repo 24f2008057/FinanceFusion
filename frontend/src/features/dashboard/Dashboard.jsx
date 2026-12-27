@@ -103,6 +103,9 @@ const Dashboard = () => {
   const [importMessage, setImportMessage] = useState('');
   const [statementOpen, setStatementOpen] = useState(false);
 
+  // [FIX 1] Holds a file that "Import" passes on to the bank statement window.
+  const [statementFile, setStatementFile] = useState(null);
+
   const handleImportFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -117,7 +120,14 @@ const Dashboard = () => {
       );
       await fetchData();
     } catch (error) {
-      setImportMessage(error?.response?.data?.detail || 'Import failed. Check the file has DATE, AMOUNT, RECEIVER, PURPOSE columns.');
+      // [FIX 1] A bank statement opens in the statement window instead of failing.
+      const detail = error?.response?.data?.detail;
+      if (detail?.code === 'BANK_STATEMENT') {
+        setStatementFile(file);
+        setStatementOpen(true);
+      } else {
+        setImportMessage(typeof detail === 'string' ? detail : 'Import failed. Could not reach the server or read the file.');
+      }
     } finally {
       setIsImporting(false);
       e.target.value = ''; // allow re-selecting the same file later
@@ -160,7 +170,7 @@ const Dashboard = () => {
             <input
               type="file"
               ref={fileInputRef}
-              accept=".xlsx,.xlsm,.pdf"
+              accept=".xlsx,.xlsm,.pdf,.csv,.tsv,.txt,.xls,.ofx,.qfx,.qif,.sta,.mt940,.940,.xml" /* [FIX 1] */
               className="hidden"
               onChange={handleImportFile}
             />
@@ -246,7 +256,8 @@ const Dashboard = () => {
 
       <StatementImport
         isOpen={statementOpen}
-        onClose={() => setStatementOpen(false)}
+        initialFile={statementFile} /* [FIX 1] */
+        onClose={() => { setStatementOpen(false); setStatementFile(null); /* [FIX 1] */ }}
         onSaved={(result) => {
           setImportMessage(
             `Saved ${result.saved} transaction${result.saved === 1 ? '' : 's'} from your bank statement` +

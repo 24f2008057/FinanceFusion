@@ -9,3 +9,6 @@ email-validator
 openpyxl
 pdfplumber
 cryptography
+# [FIX 2] reads old .xls files and unlocks protected Excel files
+xlrd
+msoffcrypto-tool

@@ -74,7 +74,7 @@ const GhostButton = ({ className, ...props }) => (
   />
 );
 
-const UploadStep = ({ onLoaded }) => {
+const UploadStep = ({ onLoaded, initialFile }) => { // [FIX 1] initialFile added
   const inputRef = useRef(null);
   const [file, setFile] = useState(null);
   const [password, setPassword] = useState('');
@@ -116,6 +116,11 @@ const UploadStep = ({ onLoaded }) => {
     run(f, '');
   };
 
+  // [FIX 1] Read the file handed over by the "Import" button straight away.
+  useEffect(() => {
+    if (initialFile) pick(initialFile);
+  }, [initialFile]);
+
   return (
     <div className="p-6 md:p-8 flex flex-col gap-5">
       <div>
@@ -128,7 +133,7 @@ const UploadStep = ({ onLoaded }) => {
       <input
         ref={inputRef}
         type="file"
-        accept=".pdf,.xlsx,.xlsm,.csv"
+        accept=".pdf,.csv,.tsv,.txt,.xlsx,.xlsm,.xls,.ofx,.qfx,.qif,.sta,.mt940,.940,.xml" /* [FIX 2] */
         className="hidden"
         onChange={(e) => {
           pick(e.target.files?.[0]);
@@ -161,7 +166,7 @@ const UploadStep = ({ onLoaded }) => {
         )}
         <div className="text-center">
           <p className="font-medium text-ink">{file ? file.name : 'Choose your statement or drop it here'}</p>
-          <p className="text-xs text-gray-500 mt-1">PDF, XLSX or CSV from any bank</p>
+          <p className="text-xs text-gray-500 mt-1">PDF, Excel, CSV, text, OFX, QIF, MT940 or CAMT.053</p> {/* [FIX 2] */}
         </div>
       </button>
 
@@ -187,7 +192,7 @@ const UploadStep = ({ onLoaded }) => {
               autoFocus
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="PDF password"
+              placeholder="File password" /* [FIX 2] Excel files can be locked too */
               className="flex-1 px-4 py-3 rounded-full bg-canvas border border-muted outline-none focus:border-accent text-sm"
             />
             <PrimaryButton type="submit" disabled={!password || loading}>
@@ -809,7 +814,7 @@ const SaveStep = ({ finalList, saving, error, onBack, onSave }) => {
   );
 };
 
-const StatementImport = ({ isOpen, onClose, onSaved }) => {
+const StatementImport = ({ isOpen, onClose, onSaved, initialFile }) => { // [FIX 1] initialFile added
   const [step, setStep] = useState(0);
   const [data, setData] = useState(null);
   const [fileName, setFileName] = useState('');
@@ -937,7 +942,7 @@ const StatementImport = ({ isOpen, onClose, onSaved }) => {
         </div>
 
         <div className="overflow-y-auto flex-1">
-          {step === 0 && <UploadStep onLoaded={handleLoaded} />}
+          {step === 0 && <UploadStep onLoaded={handleLoaded} initialFile={fileName ? null : initialFile} />}
           {step === 1 && data && (
             <MonthsStep
               data={data}
